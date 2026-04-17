@@ -1174,6 +1174,22 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
         self.emit_undo_profile_instruction_count(0);
     }
 
+    pub(crate) fn emit_current_external_call(&mut self) {
+        let insn = ebpf::get_insn_unchecked(self.program, self.pc);
+        let Some((_, (function, _))) = self
+            .executable
+            .get_loader()
+            .get_function_registry()
+            .lookup_by_key(insn.imm as u32)
+        else {
+            #[cfg(debug_assertions)]
+            unreachable!();
+            #[cfg(not(debug_assertions))]
+            return;
+        };
+        self.emit_external_call(function);
+    }
+
     fn emit_address_translation(&mut self, dst: Option<X86Register>, vm_addr: Value, len: u64, value: Option<Value>) {
         debug_assert_ne!(dst.is_some(), value.is_some());
 
@@ -1519,14 +1535,11 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
         if self.config.enable_instruction_meter {
             self.emit_ins(X86Instruction::store(OperandSize::S64, REGISTER_INSTRUCTION_METER, REGISTER_PTR_TO_VM, X86IndirectAccess::Offset(self.slot_in_vm(RuntimeEnvironmentSlot::DueInsnCount)))); // *DueInsnCount = REGISTER_INSTRUCTION_METER;
         }
-        self.emit_rust_call(Value::Register(REGISTER_SCRATCH), &[
-            Argument { index: 5, value: Value::Register(ARGUMENT_REGISTERS[5]) },
-            Argument { index: 4, value: Value::Register(ARGUMENT_REGISTERS[4]) },
-            Argument { index: 3, value: Value::Register(ARGUMENT_REGISTERS[3]) },
-            Argument { index: 2, value: Value::Register(ARGUMENT_REGISTERS[2]) },
-            Argument { index: 1, value: Value::Register(ARGUMENT_REGISTERS[1]) },
-            Argument { index: 0, value: Value::Register(REGISTER_PTR_TO_VM) },
-        ], None);
+        // eBPF helper calls are allowed to clobber r0-r5. Preserve only the VM pointer
+        // across the host call so we can inspect ProgramResult afterward.
+        self.emit_ins(X86Instruction::push(REGISTER_PTR_TO_VM, None));
+        self.emit_ins(X86Instruction::call_reg(REGISTER_SCRATCH, None));
+        self.emit_ins(X86Instruction::pop(REGISTER_PTR_TO_VM));
         if self.config.enable_instruction_meter {
             self.emit_ins(X86Instruction::load(OperandSize::S64, REGISTER_PTR_TO_VM, REGISTER_INSTRUCTION_METER, X86IndirectAccess::Offset(self.slot_in_vm(RuntimeEnvironmentSlot::PreviousInstructionMeter)))); // REGISTER_INSTRUCTION_METER = *PreviousInstructionMeter;
         }

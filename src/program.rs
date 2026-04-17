@@ -243,6 +243,10 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
 /// Syscall codegen function for JIT compiler
 pub type BuiltinCodegen<C> = fn(&mut JitCompiler<C>);
 
+fn builtin_function_external_codegen<C: ContextObject>(jit: &mut JitCompiler<C>) {
+    jit.emit_current_external_call();
+}
+
 /// Represents the interface to a fixed functionality program
 #[derive(Eq)]
 pub struct BuiltinProgram<C: ContextObject> {
@@ -306,10 +310,20 @@ impl<C: ContextObject> BuiltinProgram<C> {
             .saturating_add(self.sparse_registry.mem_size())
     }
 
-    /// Register a function both in the sparse and dense registries
-    ///
-    /// This is a low-level function. Prefer using [`Self::register_definition`].
+    /// Register a builtin function using the legacy single-function entry shape.
     pub fn register_function(
+        &mut self,
+        name: &str,
+        function: BuiltinFunction<C>,
+    ) -> Result<(), ElfError> {
+        self.register_function_with_codegen(
+            name,
+            (function, builtin_function_external_codegen::<C>),
+        )
+    }
+
+    /// Register a function both in the sparse and dense registries.
+    pub fn register_function_with_codegen(
         &mut self,
         name: &str,
         entry: (BuiltinFunction<C>, BuiltinCodegen<C>),
@@ -325,7 +339,13 @@ impl<C: ContextObject> BuiltinProgram<C> {
         &mut self,
         name: &str,
     ) -> Result<(), ElfError> {
-        self.register_function(name, (BFD::vm, BFD::codegen))
+        self.register_function_with_codegen(
+            name,
+            (
+                BFD::vm as BuiltinFunction<C>,
+                BFD::codegen as BuiltinCodegen<C>,
+            ),
+        )
     }
 
     /// Remove a function by name (if it exists)
@@ -411,6 +431,83 @@ impl<C: ContextObject> std::fmt::Debug for BuiltinProgram<C> {
 /// Generates an adapter for a BuiltinFunction between the Rust and the VM interface
 #[macro_export]
 macro_rules! declare_builtin_function {
+    (
+        $(#[$attr:meta])*
+        $name:ident $(<$($generic_ident:tt : $generic_type:tt),+>)?,
+        fn rust(
+            $vm:ident : &mut $ContextObject:ty,
+            $arg_a:ident : u64,
+            $arg_b:ident : u64,
+            $arg_c:ident : u64,
+            $arg_d:ident : u64,
+            $arg_e:ident : u64,
+            $memory_mapping:ident : &mut $MemoryMapping:ty,
+        ) -> $Result:ty {
+            $($rust:tt)*
+        }
+    ) => {
+        $(#[$attr])*
+        pub struct $name {}
+        impl $name {
+            /// Rust interface
+            pub fn rust $(<$($generic_ident : $generic_type),+>)? (
+                $vm: &mut $ContextObject,
+                $arg_a: u64,
+                $arg_b: u64,
+                $arg_c: u64,
+                $arg_d: u64,
+                $arg_e: u64,
+                $memory_mapping: &mut $MemoryMapping,
+            ) -> $Result {
+                $($rust)*
+            }
+            /// VM interface
+            #[allow(clippy::too_many_arguments)]
+            pub fn vm $(<$($generic_ident : $generic_type),+>)? (
+                mut vm: $crate::vm::EncryptedHostAddressToEbpfVm<$ContextObject>,
+                a: u64,
+                b: u64,
+                c: u64,
+                d: u64,
+                e: u64,
+            ) {
+                unsafe {
+                    vm.with_vm(|vm| {
+                        let enable_insn_meter = vm.loader.get_config().enable_instruction_meter;
+                        let context_ptr = vm.context_ptr();
+                        let memory_ptr = vm.memory_ptr();
+                        if enable_insn_meter {
+                            let used_cus = vm.previous_instruction_meter - vm.due_insn_count;
+                            <$ContextObject as $crate::vm::ContextObject>::consume(
+                                &mut *context_ptr,
+                                used_cus,
+                            );
+                        }
+                        let converted_result: $crate::error::ProgramResult =
+                            Self::rust$(::<$($generic_ident),+>)?(
+                                &mut *context_ptr,
+                                a,
+                                b,
+                                c,
+                                d,
+                                e,
+                                &mut *memory_ptr,
+                            )
+                            .map_err(|err| $crate::error::EbpfError::SyscallError(err.into()))
+                            .into();
+                        vm.program_result = converted_result;
+                        if enable_insn_meter {
+                            vm.previous_instruction_meter =
+                                <$ContextObject as $crate::vm::ContextObject>::get_remaining(
+                                    &*context_ptr,
+                                );
+                        }
+                    })
+                }
+            }
+        }
+    };
+
     (
         $(#[$attr:meta])*
         $name:ident $(<$($generic_ident:tt : $generic_type:tt),+>)?,

@@ -165,7 +165,7 @@ fn main() {
 
     context_object.memory_mapping = MemoryMapping::new(regions, config, sbpf_version).unwrap();
 
-    let mut vm = EbpfVm::new(
+    let mut vm = EbpfVm::new_with_context(
         executable.get_loader().clone(),
         executable.get_sbpf_version(),
         &mut context_object,

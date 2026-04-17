@@ -18,7 +18,9 @@ use crate::{
     error::{EbpfError, ProgramResult},
     interpreter::Interpreter,
     memory_region::MemoryMapping,
-    program::{BuiltinFunction, BuiltinProgram, FunctionRegistry, SBPFVersion},
+    program::{
+        BuiltinCodegen, BuiltinFunction, BuiltinProgram, FunctionRegistry, SBPFVersion,
+    },
     static_analysis::{Analysis, DummyContextObject, RegisterTraceEntry},
 };
 // Re-export defaults for direct access without the module path.
@@ -203,7 +205,9 @@ pub trait ContextObject {
     /// Get the number of remaining instructions allowed
     fn get_remaining(&self) -> u64;
     /// Return a mutable pointer to the active MemoryMapping
-    fn active_mapping_ptr(&mut self) -> ptr::NonNull<MemoryMapping>;
+    fn active_mapping_ptr(&mut self) -> ptr::NonNull<MemoryMapping<'_>> {
+        panic!("ContextObject::active_mapping_ptr is not implemented for this context")
+    }
 }
 
 /// Statistic of taken branches (from a recorded trace)
@@ -212,6 +216,24 @@ pub struct DynamicAnalysis {
     pub edge_counter_max: usize,
     /// src_node, dst_node, edge_counter
     pub edges: BTreeMap<usize, BTreeMap<usize, usize>>,
+}
+
+/// Converts legacy and native builtin invocation inputs into a builtin function pointer.
+pub trait IntoBuiltinFunction<C: ContextObject> {
+    /// Extract the builtin function pointer.
+    fn into_builtin_function(self) -> BuiltinFunction<C>;
+}
+
+impl<C: ContextObject> IntoBuiltinFunction<C> for BuiltinFunction<C> {
+    fn into_builtin_function(self) -> BuiltinFunction<C> {
+        self
+    }
+}
+
+impl<C: ContextObject> IntoBuiltinFunction<C> for (BuiltinFunction<C>, BuiltinCodegen<C>) {
+    fn into_builtin_function(self) -> BuiltinFunction<C> {
+        self.0
+    }
 }
 
 impl DynamicAnalysis {
@@ -325,7 +347,7 @@ pub enum RuntimeEnvironmentSlot {
 ///
 /// context_object.memory_mapping = MemoryMapping::new(regions, executable.get_config(), sbpf_version).unwrap();
 ///
-/// let mut vm = EbpfVm::new(loader, sbpf_version, &mut context_object, stack_len);
+/// let mut vm = EbpfVm::new_with_context(loader, sbpf_version, &mut context_object, stack_len);
 ///
 /// let mut call_frames = vec![CallFrame::default(); executable.get_config().max_call_depth];
 /// let (instruction_count, result) = vm.execute_program(
@@ -362,7 +384,7 @@ pub struct EbpfVm<'a, C: ContextObject> {
     /// ProgramResult inlined
     pub program_result: ProgramResult,
     /// MemoryMapping inlined
-    pub(crate) memory_mapping: ptr::NonNull<MemoryMapping>,
+    pub(crate) memory_mapping: ptr::NonNull<MemoryMapping<'static>>,
     /// Loader built-in program
     pub loader: Arc<BuiltinProgram<C>>,
     /// Collector for the instruction trace
@@ -373,14 +395,17 @@ pub struct EbpfVm<'a, C: ContextObject> {
     /// Debug metadata passed
     #[cfg(feature = "debugger")]
     pub debug_metadata: Option<String>,
+    /// Optional owned memory mapping for compatibility with the legacy constructor
+    owned_memory_mapping: Option<Box<MemoryMapping<'static>>>,
 }
 
 impl<'a, C: ContextObject> EbpfVm<'a, C> {
-    /// Creates a new virtual machine instance.
-    pub fn new(
+    fn new_internal(
         loader: Arc<BuiltinProgram<C>>,
         sbpf_version: SBPFVersion,
-        context_object: &'a mut C,
+        context_object_pointer: ptr::NonNull<C>,
+        memory_mapping: ptr::NonNull<MemoryMapping<'static>>,
+        owned_memory_mapping: Option<Box<MemoryMapping<'static>>>,
         stack_len: usize,
     ) -> Self {
         let config = loader.get_config();
@@ -391,12 +416,10 @@ impl<'a, C: ContextObject> EbpfVm<'a, C> {
             } else {
                 stack_len
             } as u64);
-
-        let memory_mapping = context_object.active_mapping_ptr();
         EbpfVm {
             host_stack_pointer: std::ptr::null_mut(),
             call_depth: 0,
-            context_object_pointer: ptr::NonNull::from_mut(context_object),
+            context_object_pointer,
             context_object_lifetime: PhantomData,
             previous_instruction_meter: 0,
             due_insn_count: 0,
@@ -413,7 +436,50 @@ impl<'a, C: ContextObject> EbpfVm<'a, C> {
             #[cfg(feature = "debugger")]
             debug_metadata: None,
             register_trace: Vec::default(),
+            owned_memory_mapping,
         }
+    }
+
+    /// Creates a new virtual machine instance owning the provided memory mapping.
+    pub fn new(
+        loader: Arc<BuiltinProgram<C>>,
+        sbpf_version: SBPFVersion,
+        context_object: &'a mut C,
+        memory_mapping: MemoryMapping<'a>,
+        stack_len: usize,
+    ) -> Self {
+        let mut owned_memory_mapping = Box::new(memory_mapping.erase_lifetime());
+        let _ = owned_memory_mapping.initialize();
+        let memory_mapping_ptr = ptr::NonNull::from(owned_memory_mapping.as_mut());
+        let context_object_pointer = ptr::NonNull::from(context_object);
+        Self::new_internal(
+            loader,
+            sbpf_version,
+            context_object_pointer,
+            memory_mapping_ptr,
+            Some(owned_memory_mapping),
+            stack_len,
+        )
+    }
+
+    /// Creates a new virtual machine instance using the context object's active memory mapping.
+    pub fn new_with_context(
+        loader: Arc<BuiltinProgram<C>>,
+        sbpf_version: SBPFVersion,
+        context_object: &'a mut C,
+        stack_len: usize,
+    ) -> Self {
+        let context_object_pointer = ptr::NonNull::from(context_object);
+        let raw_context_object = context_object_pointer.as_ptr();
+        let memory_mapping = unsafe { (&mut *raw_context_object).active_mapping_ptr().cast() };
+        Self::new_internal(
+            loader,
+            sbpf_version,
+            context_object_pointer,
+            memory_mapping,
+            None,
+            stack_len,
+        )
     }
 
     /// Execute the program
@@ -493,8 +559,8 @@ impl<'a, C: ContextObject> EbpfVm<'a, C> {
     }
 
     /// Invokes a built-in function
-    pub fn invoke_function(&mut self, function: BuiltinFunction<C>) {
-        function(
+    pub fn invoke_function<F: IntoBuiltinFunction<C>>(&mut self, function: F) {
+        function.into_builtin_function()(
             self.encrypted_host_address(),
             self.registers[1],
             self.registers[2],
@@ -531,15 +597,26 @@ impl<'a, C: ContextObject> EbpfVm<'a, C> {
         unsafe { self.context_object_pointer.as_mut() }
     }
 
+    /// Returns a raw pointer to the context object referenced by this VM.
+    pub fn context_ptr(&mut self) -> *mut C {
+        self.context_object_pointer.as_ptr()
+    }
+
     // Intentionally not public. Users are expected to store their memory mapping inside – and
     // access from – C.
-    pub(crate) fn memory(&mut self) -> &mut MemoryMapping {
+    /// Returns the active memory mapping for the VM.
+    pub fn memory(&mut self) -> &mut MemoryMapping<'static> {
         // SAFETY: we've the unique reference to self here, so there can't be other live references
         // to `C` either, whether via the memory_mapping or the context_object_pointer itself.
         //
         // The `context_object_pointer` is pointing at a valid-to-dereference `C` at all times
         // through the EbpfVm lifetime.
         unsafe { self.memory_mapping.as_mut() }
+    }
+
+    /// Returns a raw pointer to the active memory mapping for this VM.
+    pub fn memory_ptr(&mut self) -> *mut MemoryMapping<'static> {
+        self.memory_mapping.as_ptr()
     }
 }
 
@@ -605,7 +682,7 @@ mod tests {
 
     #[test]
     fn test_runtime_environment_slots() {
-        struct DummyContextObject(MemoryMapping);
+        struct DummyContextObject(MemoryMapping<'static>);
         impl ContextObject for DummyContextObject {
             fn consume(&mut self, _: u64) {
                 todo!()
@@ -613,7 +690,7 @@ mod tests {
             fn get_remaining(&self) -> u64 {
                 todo!()
             }
-            fn active_mapping_ptr(&mut self) -> NonNull<MemoryMapping> {
+            fn active_mapping_ptr(&mut self) -> NonNull<MemoryMapping<'_>> {
                 NonNull::from_mut(&mut self.0)
             }
         }
@@ -621,7 +698,7 @@ mod tests {
         let config = Config::default();
         let mut context_object =
             DummyContextObject(MemoryMapping::new(vec![], &config, version).unwrap());
-        let env = super::EbpfVm::new(
+        let env = super::EbpfVm::new_with_context(
             Arc::new(BuiltinProgram::new_mock()),
             version,
             &mut context_object,

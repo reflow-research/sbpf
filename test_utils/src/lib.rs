@@ -28,7 +28,7 @@ pub mod syscalls;
 pub struct TestContextObject {
     /// Maximal amount of instructions which still can be executed
     pub remaining: u64,
-    pub memory_mapping: MemoryMapping,
+    pub memory_mapping: MemoryMapping<'static>,
 }
 
 impl Default for TestContextObject {
@@ -50,7 +50,7 @@ impl ContextObject for TestContextObject {
         self.remaining
     }
 
-    fn active_mapping_ptr(&mut self) -> ptr::NonNull<MemoryMapping> {
+    fn active_mapping_ptr(&mut self) -> ptr::NonNull<MemoryMapping<'_>> {
         ptr::NonNull::from_ref(&mut self.memory_mapping)
     }
 }
@@ -227,7 +227,7 @@ pub fn create_memory_mapping<'a, C: ContextObject>(
     heap: &'a mut AlignedMemory<{ HOST_ALIGN }>,
     additional_regions: Vec<MemoryRegion>,
     access_violation_handler: Option<AccessViolationHandler>,
-) -> Result<MemoryMapping, EbpfError> {
+) -> Result<MemoryMapping<'static>, EbpfError> {
     let config = executable.get_config();
     let sbpf_version = executable.get_sbpf_version();
     let regions: Vec<MemoryRegion> = vec![
@@ -259,6 +259,7 @@ pub fn create_memory_mapping<'a, C: ContextObject>(
             MemoryMapping::new(regions, config, sbpf_version)?
         },
     )
+    .map(MemoryMapping::erase_lifetime)
 }
 
 #[macro_export]
@@ -278,7 +279,7 @@ macro_rules! create_vm {
         )
         .unwrap();
 
-        let mut $vm_name = solana_sbpf::vm::EbpfVm::new(
+        let mut $vm_name = solana_sbpf::vm::EbpfVm::new_with_context(
             $verified_executable.get_loader().clone(),
             $verified_executable.get_sbpf_version(),
             $context_object,

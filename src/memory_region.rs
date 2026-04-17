@@ -8,7 +8,7 @@ use crate::{
     vm::Config,
 };
 use std::fmt::Formatter;
-use std::{array, cell::UnsafeCell, fmt, mem, ops::Range, ptr};
+use std::{array, cell::UnsafeCell, fmt, marker::PhantomData, mem, ops::Range, ptr};
 
 /* Explanation of the Gapped Memory
 
@@ -50,6 +50,10 @@ pub struct MemoryRegion {
     pub vm_addr: u64,
     /// Length in bytes
     pub len: u64,
+    /// Bit mask selecting the gapped portion of the virtual address
+    pub vm_gap_mask: u64,
+    /// Single bit indicating whether a virtual address lands in a gap
+    pub vm_gap_bit: u64,
     /// Size of regular gaps as bit shift (63 means this region is continuous)
     pub vm_gap_shift: u8,
     /// Is `AccessType::Store` allowed without triggering an access violation
@@ -63,14 +67,20 @@ impl MemoryRegion {
         let mut vm_gap_shift = (std::mem::size_of::<u64>() as u8)
             .saturating_mul(8)
             .saturating_sub(1);
+        let mut vm_gap_mask = 0;
+        let mut vm_gap_bit = 0;
         if vm_gap_size > 0 {
             vm_gap_shift = vm_gap_shift.saturating_sub(vm_gap_size.leading_zeros() as u8);
             debug_assert_eq!(Some(vm_gap_size), 1_u64.checked_shl(vm_gap_shift as u32));
+            vm_gap_mask = (-1i64).checked_shl(vm_gap_shift as u32).unwrap_or(0) as u64;
+            vm_gap_bit = 1_u64.checked_shl(vm_gap_shift as u32).unwrap_or(0);
         };
         MemoryRegion {
             host_addr: slice.as_ptr() as u64,
             vm_addr,
             len: slice.len() as u64,
+            vm_gap_mask,
+            vm_gap_bit,
             vm_gap_shift,
             writable,
             access_violation_handler_payload: None,
@@ -107,6 +117,7 @@ impl MemoryRegion {
     }
 
     /// Convert a virtual machine address into a host address
+    #[inline(always)]
     pub fn vm_to_host(&self, access_type: AccessType, vm_addr: u64, len: u64) -> Option<u64> {
         if access_type == AccessType::Store && !self.writable {
             return None;
@@ -119,29 +130,22 @@ impl MemoryRegion {
             return None;
         }
 
-        let begin_offset = vm_addr.saturating_sub(self.vm_addr);
+        let begin_offset = vm_addr - self.vm_addr;
         if self.vm_gap_shift == 63 {
             // fast path for non-gapped regions
-            if let Some(end_offset) = begin_offset.checked_add(len) {
-                if end_offset <= self.len {
-                    return Some(self.host_addr.saturating_add(begin_offset));
-                }
+            let end_offset = begin_offset.wrapping_add(len);
+            if end_offset >= begin_offset && end_offset <= self.len {
+                return Some(self.host_addr.wrapping_add(begin_offset));
             }
             return None;
         }
 
-        let is_in_gap = (begin_offset
-            .checked_shr(self.vm_gap_shift as u32)
-            .unwrap_or(0)
-            & 1)
-            == 1;
-        let gap_mask = (-1i64).checked_shl(self.vm_gap_shift as u32).unwrap_or(0) as u64;
-        let gapped_offset =
-            (begin_offset & gap_mask).checked_shr(1).unwrap_or(0) | (begin_offset & !gap_mask);
-        if let Some(end_offset) = gapped_offset.checked_add(len) {
-            if end_offset <= self.len && !is_in_gap {
-                return Some(self.host_addr.saturating_add(gapped_offset));
-            }
+        let is_in_gap = (begin_offset & self.vm_gap_bit) != 0;
+        let gapped_offset = ((begin_offset & self.vm_gap_mask) >> 1)
+            | (begin_offset & !self.vm_gap_mask);
+        let end_offset = gapped_offset.wrapping_add(len);
+        if end_offset >= gapped_offset && end_offset <= self.len && !is_in_gap {
+            return Some(self.host_addr.wrapping_add(gapped_offset));
         }
         None
     }
@@ -400,7 +404,7 @@ impl AlignedMemoryMapping {
 }
 
 /// Common parts of [UnalignedMemoryMapping] and [AlignedMemoryMapping]
-pub struct MemoryMapping {
+pub struct MemoryMapping<'a> {
     /// Access violation handler
     access_violation_handler: AccessViolationHandler,
     max_call_depth: i64,
@@ -409,10 +413,13 @@ pub struct MemoryMapping {
     /// Executable sbpf_version
     sbpf_version: SBPFVersion,
     initialized: bool,
+    _phantom: PhantomData<&'a ()>,
+    pub(crate) jit_regions: *const MemoryRegion,
+    pub(crate) jit_cache_entries: *const MappingCacheEntry,
     ty: MemoryMappingType,
 }
 
-impl fmt::Debug for MemoryMapping {
+impl fmt::Debug for MemoryMapping<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("MemoryMapping")
             .field("max_call_depth", &self.max_call_depth)
@@ -433,7 +440,7 @@ pub enum MemoryMappingType {
     Unaligned(UnalignedMemoryMapping),
 }
 
-impl MemoryMapping {
+impl<'a> MemoryMapping<'a> {
     /// Creates a new memory mapping.
     ///
     /// Uses aligned or unaligned memory mapping depending on the value of
@@ -474,6 +481,9 @@ impl MemoryMapping {
             disable_address_translation: !config.enable_address_translation,
             sbpf_version,
             initialized: false,
+            _phantom: PhantomData,
+            jit_regions: ptr::null(),
+            jit_cache_entries: ptr::null(),
             ty,
         }
     }
@@ -547,6 +557,7 @@ impl MemoryMapping {
     }
 
     /// Loads `size_of::<T>()` bytes from the given address.
+    #[inline(always)]
     pub fn load<T: Pod + Into<u64>>(&mut self, vm_addr: u64) -> ProgramResult {
         let len = mem::size_of::<T>() as u64;
         debug_assert!(len <= mem::size_of::<u64>() as u64);
@@ -560,7 +571,7 @@ impl MemoryMapping {
     }
 
     /// Store `value` at the given address.
-    #[inline]
+    #[inline(always)]
     pub fn store<T: Pod>(&mut self, value: T, vm_addr: u64) -> ProgramResult {
         let len = mem::size_of::<T>() as u64;
         debug_assert!(len <= mem::size_of::<u64>() as u64);
@@ -623,10 +634,14 @@ impl MemoryMapping {
         {
             return Err(EbpfError::InvalidMemoryRegion(index));
         }
-        match &mut self.ty {
+        let result = match &mut self.ty {
             MemoryMappingType::Aligned(inner) => inner.replace_region(index, region),
             MemoryMappingType::Unaligned(inner) => inner.replace_region(index, region),
+        };
+        if result.is_ok() {
+            self.refresh_jit_metadata();
         }
+        result
     }
 
     /// Initialize the MemoryMapping
@@ -636,7 +651,32 @@ impl MemoryMapping {
             MemoryMappingType::Unaligned(inner) => inner.initialize(),
         };
         self.initialized = result.is_ok();
+        if self.initialized {
+            self.refresh_jit_metadata();
+        }
         result
+    }
+
+    fn refresh_jit_metadata(&mut self) {
+        match &mut self.ty {
+            MemoryMappingType::Aligned(inner) => {
+                self.jit_regions = inner.regions.as_ptr();
+                self.jit_cache_entries = ptr::null();
+            }
+            MemoryMappingType::Unaligned(inner) => {
+                self.jit_regions = inner.regions.as_ptr();
+                // Safety: the cache lives inside `inner` for the lifetime of the mapping.
+                self.jit_cache_entries =
+                    unsafe { (*inner.cache.get()).entries.as_ptr() };
+            }
+        }
+    }
+
+    /// Erase the compatibility lifetime from this mapping.
+    pub fn erase_lifetime(self) -> MemoryMapping<'static> {
+        // SAFETY: `MemoryMapping` does not actually borrow from `'a`; the lifetime
+        // exists only for compatibility with older downstream APIs.
+        unsafe { std::mem::transmute(self) }
     }
 
     fn generate_access_violation(
@@ -677,15 +717,18 @@ impl MemoryMapping {
 }
 
 /// Fast, small linear cache used to speed up unaligned memory mapping.
+#[derive(Debug, Copy, Clone)]
+#[repr(C)]
+pub(crate) struct MappingCacheEntry {
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+    pub(crate) region_index: usize,
+}
+
 #[derive(Debug)]
 struct MappingCache {
     // The cached entries.
-    entries: [(Range<u64>, usize); MappingCache::SIZE],
-    // Index of the last accessed memory region.
-    //
-    // New entries are written backwards, so that find() can always scan
-    // forward which is faster.
-    head: usize,
+    entries: [MappingCacheEntry; MappingCache::SIZE],
 }
 
 impl MappingCache {
@@ -694,20 +737,19 @@ impl MappingCache {
 
     fn new() -> MappingCache {
         MappingCache {
-            entries: array::from_fn(|_| (0..0, 0)),
-            head: 0,
+            entries: array::from_fn(|_| MappingCacheEntry {
+                start: 0,
+                end: 0,
+                region_index: 0,
+            }),
         }
     }
 
     #[inline]
     fn find(&self, vm_addr: u64) -> Option<usize> {
-        for i in 0..Self::SIZE {
-            let index = self.head.wrapping_add(i) % Self::SIZE;
-            // Safety:
-            // index is guaranteed to be between 0..Self::SIZE
-            let (vm_range, region_index) = unsafe { self.entries.get_unchecked(index) };
-            if vm_range.contains(&vm_addr) {
-                return Some(*region_index);
+        for entry in self.entries.iter() {
+            if entry.start <= vm_addr && vm_addr < entry.end {
+                return Some(entry.region_index);
             }
         }
 
@@ -716,16 +758,21 @@ impl MappingCache {
 
     #[inline]
     fn insert(&mut self, vm_range: Range<u64>, region_index: usize) {
-        self.head = self.head.wrapping_sub(1) % Self::SIZE;
-        // Safety:
-        // self.head is guaranteed to be between 0..Self::SIZE
-        unsafe { *self.entries.get_unchecked_mut(self.head) = (vm_range, region_index) };
+        self.entries.rotate_right(1);
+        self.entries[0] = MappingCacheEntry {
+            start: vm_range.start,
+            end: vm_range.end,
+            region_index,
+        };
     }
 
     #[inline]
     fn flush(&mut self) {
-        self.entries = array::from_fn(|_| (0..0, 0));
-        self.head = 0;
+        self.entries = array::from_fn(|_| MappingCacheEntry {
+            start: 0,
+            end: 0,
+            region_index: 0,
+        });
     }
 }
 
@@ -741,7 +788,12 @@ mod test {
         let mut cache = MappingCache::new();
         assert_eq!(cache.find(0), None);
 
-        let mut ranges = vec![10u64..20, 20..30, 30..40, 40..50];
+        let mut ranges: Vec<_> = (0..MappingCache::SIZE)
+            .map(|i| {
+                let start = 10 + (i as u64) * 10;
+                start..start + 10
+            })
+            .collect();
         for (region, range) in ranges.iter().cloned().enumerate() {
             cache.insert(range, region);
         }
@@ -754,15 +806,16 @@ mod test {
             assert_eq!(cache.find(range.start), Some(region));
             assert_eq!(cache.find(range.start + 1), Some(region));
             assert_eq!(cache.find(range.end - 1), Some(region));
-            if region < 3 {
+            if region + 1 < ranges.len() {
                 assert_eq!(cache.find(range.end), Some(region + 1));
             } else {
                 assert_eq!(cache.find(range.end), None);
             }
         }
 
-        cache.insert(50..60, 4);
-        ranges.push(50..60);
+        let next_start = 10 + (ranges.len() as u64) * 10;
+        cache.insert(next_start..next_start + 10, ranges.len());
+        ranges.push(next_start..next_start + 10);
         for (region, range) in ranges.iter().enumerate() {
             if region == 0 {
                 assert_eq!(cache.find(range.start), None);
@@ -776,7 +829,7 @@ mod test {
             assert_eq!(cache.find(range.start), Some(region));
             assert_eq!(cache.find(range.start + 1), Some(region));
             assert_eq!(cache.find(range.end - 1), Some(region));
-            if region < 4 {
+            if region + 1 < ranges.len() {
                 assert_eq!(cache.find(range.end), Some(region + 1));
             } else {
                 assert_eq!(cache.find(range.end), None);
